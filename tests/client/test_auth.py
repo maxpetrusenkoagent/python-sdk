@@ -11,7 +11,12 @@ import pytest
 from inline_snapshot import Is, snapshot
 from pydantic import AnyHttpUrl, AnyUrl
 
-from mcp.client.auth import OAuthClientProvider, PKCEParameters
+from mcp.client.auth import (
+    OAuthClientProvider,
+    PKCEParameters,
+    build_authorization_code_token_request,
+    build_authorization_redirect,
+)
 from mcp.client.auth.exceptions import OAuthFlowError
 from mcp.client.auth.utils import (
     build_oauth_authorization_server_metadata_discovery_urls,
@@ -76,6 +81,166 @@ def client_metadata():
         redirect_uris=[AnyUrl("http://localhost:3030/callback")],
         scope="read write",
     )
+
+
+def test_build_authorization_redirect_returns_resumable_oauth_state(client_metadata: OAuthClientMetadata) -> None:
+    """The authorization step can be built without browser/callback handlers."""
+    redirect = build_authorization_redirect(
+        authorization_endpoint="https://auth.example.com/authorize?audience=api",
+        client_info=OAuthClientInformationFull(
+            client_id="test_client",
+            redirect_uris=[AnyUrl("http://localhost:3030/callback")],
+        ),
+        client_metadata=client_metadata,
+        pkce_params=PKCEParameters(code_verifier="v" * 64, code_challenge="c" * 64),
+        state="stored-state",
+        resource_url="https://api.example.com/v1/mcp",
+    )
+
+    assert redirect.state == "stored-state"
+    assert redirect.code_verifier == "v" * 64
+    assert "code_verifier" not in repr(redirect)
+
+    parsed = urlparse(redirect.authorization_url)
+    assert parsed.scheme == "https"
+    assert parsed.netloc == "auth.example.com"
+    assert parsed.path == "/authorize"
+
+    params = parse_qs(parsed.query)
+    assert params == {
+        "audience": ["api"],
+        "response_type": ["code"],
+        "client_id": ["test_client"],
+        "redirect_uri": ["http://localhost:3030/callback"],
+        "state": ["stored-state"],
+        "code_challenge": ["c" * 64],
+        "code_challenge_method": ["S256"],
+        "resource": ["https://api.example.com/v1/mcp"],
+        "scope": ["read write"],
+    }
+
+
+def test_build_authorization_redirect_prompts_for_offline_access() -> None:
+    redirect = build_authorization_redirect(
+        authorization_endpoint="https://auth.example.com/authorize",
+        client_info=OAuthClientInformationFull(
+            client_id="test_client",
+            redirect_uris=[AnyUrl("http://localhost:3030/callback")],
+        ),
+        client_metadata=OAuthClientMetadata(
+            redirect_uris=[AnyUrl("http://localhost:3030/callback")],
+            scope="read offline_access",
+        ),
+        pkce_params=PKCEParameters(code_verifier="v" * 64, code_challenge="c" * 64),
+        state="stored-state",
+    )
+
+    assert parse_qs(urlparse(redirect.authorization_url).query)["prompt"] == ["consent"]
+
+
+def test_build_authorization_redirect_omits_scope_when_absent() -> None:
+    redirect = build_authorization_redirect(
+        authorization_endpoint="https://auth.example.com/authorize",
+        client_info=OAuthClientInformationFull(
+            client_id="test_client",
+            redirect_uris=[AnyUrl("http://localhost:3030/callback")],
+        ),
+        client_metadata=OAuthClientMetadata(redirect_uris=[AnyUrl("http://localhost:3030/callback")]),
+        pkce_params=PKCEParameters(code_verifier="v" * 64, code_challenge="c" * 64),
+        state="stored-state",
+    )
+
+    params = parse_qs(urlparse(redirect.authorization_url).query)
+    assert "scope" not in params
+    assert "prompt" not in params
+
+
+def test_build_authorization_redirect_requires_redirect_uri() -> None:
+    with pytest.raises(OAuthFlowError, match="No redirect URIs provided"):
+        build_authorization_redirect(
+            authorization_endpoint="https://auth.example.com/authorize",
+            client_info=OAuthClientInformationFull(
+                client_id="test_client",
+                redirect_uris=[AnyUrl("http://localhost:3030/callback")],
+            ),
+            client_metadata=OAuthClientMetadata(redirect_uris=None),
+        )
+
+
+def test_build_authorization_redirect_requires_client_id() -> None:
+    with pytest.raises(OAuthFlowError, match="No client ID provided"):
+        build_authorization_redirect(
+            authorization_endpoint="https://auth.example.com/authorize",
+            client_info=OAuthClientInformationFull(
+                client_id=None,
+                redirect_uris=[AnyUrl("http://localhost:3030/callback")],
+            ),
+            client_metadata=OAuthClientMetadata(redirect_uris=[AnyUrl("http://localhost:3030/callback")]),
+        )
+
+
+def test_build_authorization_code_token_request_resumes_from_stored_redirect_state() -> None:
+    """Proxy callers can resume with the callback code and stored PKCE verifier."""
+    request = build_authorization_code_token_request(
+        token_endpoint="https://auth.example.com/token",
+        client_info=OAuthClientInformationFull(
+            client_id="test_client",
+            redirect_uris=[AnyUrl("http://localhost:3030/callback")],
+            token_endpoint_auth_method="none",
+        ),
+        authorization_code="callback-code",
+        code_verifier="stored-verifier",
+        redirect_uri=AnyUrl("http://localhost:3030/callback"),
+        resource_url="https://api.example.com/v1/mcp",
+    )
+
+    assert request.method == "POST"
+    assert str(request.url) == "https://auth.example.com/token"
+    assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+    body = parse_qs(request.content.decode())
+    assert body == {
+        "grant_type": ["authorization_code"],
+        "code": ["callback-code"],
+        "redirect_uri": ["http://localhost:3030/callback"],
+        "client_id": ["test_client"],
+        "code_verifier": ["stored-verifier"],
+        "resource": ["https://api.example.com/v1/mcp"],
+    }
+
+
+def test_build_authorization_code_token_request_applies_client_secret_basic() -> None:
+    request = build_authorization_code_token_request(
+        token_endpoint="https://auth.example.com/token",
+        client_info=OAuthClientInformationFull(
+            client_id="test@client",
+            client_secret="test:secret",
+            redirect_uris=[AnyUrl("http://localhost:3030/callback")],
+            token_endpoint_auth_method="client_secret_basic",
+        ),
+        authorization_code="callback-code",
+        code_verifier="stored-verifier",
+        redirect_uri=AnyUrl("http://localhost:3030/callback"),
+    )
+
+    decoded = base64.b64decode(request.headers["Authorization"].removeprefix("Basic ")).decode()
+    assert decoded == "test%40client:test%3Asecret"
+    body = parse_qs(request.content.decode())
+    assert body["client_id"] == ["test@client"]
+    assert "client_secret" not in body
+
+
+def test_build_authorization_code_token_request_requires_client_id() -> None:
+    with pytest.raises(OAuthFlowError, match="Missing client info"):
+        build_authorization_code_token_request(
+            token_endpoint="https://auth.example.com/token",
+            client_info=OAuthClientInformationFull(
+                client_id=None,
+                redirect_uris=[AnyUrl("http://localhost:3030/callback")],
+            ),
+            authorization_code="callback-code",
+            code_verifier="stored-verifier",
+            redirect_uri=AnyUrl("http://localhost:3030/callback"),
+        )
 
 
 @pytest.fixture

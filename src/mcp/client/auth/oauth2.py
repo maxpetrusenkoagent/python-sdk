@@ -12,7 +12,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
-from urllib.parse import quote, urlencode, urljoin, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlunparse
 
 import anyio
 import httpx
@@ -72,6 +72,166 @@ class PKCEParameters(BaseModel):
         digest = hashlib.sha256(code_verifier.encode()).digest()
         code_challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
         return cls(code_verifier=code_verifier, code_challenge=code_challenge)
+
+
+@dataclass(frozen=True)
+class OAuthAuthorizationRedirect:
+    """Resumable OAuth authorization redirect state.
+
+    Proxy and server-side callers can persist this value, send the authorization
+    URL to a user, and later resume token exchange with the returned code plus
+    the stored state and code verifier.
+    """
+
+    authorization_url: str
+    state: str
+    code_verifier: str = field(repr=False)
+
+
+def build_authorization_redirect(
+    *,
+    authorization_endpoint: str,
+    client_info: OAuthClientInformationFull,
+    client_metadata: OAuthClientMetadata,
+    pkce_params: PKCEParameters | None = None,
+    state: str | None = None,
+    resource_url: str | None = None,
+) -> OAuthAuthorizationRedirect:
+    """Build an OAuth authorization URL and resumable redirect state.
+
+    Args:
+        authorization_endpoint: Authorization endpoint URL.
+        client_info: Registered OAuth client information.
+        client_metadata: Client metadata containing redirect URIs and scopes.
+        pkce_params: Optional PKCE parameters. Generated when omitted.
+        state: Optional OAuth state value. Generated when omitted.
+        resource_url: Optional RFC 8707 resource value.
+
+    Returns:
+        Authorization URL plus the state and code verifier needed to resume.
+
+    Raises:
+        OAuthFlowError: If no client ID or redirect URI is available.
+    """
+    if client_info.client_id is None:
+        raise OAuthFlowError("No client ID provided for authorization code grant")
+    if not client_metadata.redirect_uris:
+        raise OAuthFlowError("No redirect URIs provided for authorization code grant")
+
+    pkce_params = pkce_params or PKCEParameters.generate()
+    state = state or secrets.token_urlsafe(32)
+
+    auth_params = {
+        "response_type": "code",
+        "client_id": client_info.client_id,
+        "redirect_uri": str(client_metadata.redirect_uris[0]),
+        "state": state,
+        "code_challenge": pkce_params.code_challenge,
+        "code_challenge_method": "S256",
+    }
+
+    if resource_url:
+        auth_params["resource"] = resource_url
+
+    if client_metadata.scope:
+        auth_params["scope"] = client_metadata.scope
+
+        # OIDC requires prompt=consent when offline_access is requested
+        # https://openid.net/specs/openid-connect-core-1_0.html#OfflineAccess
+        if "offline_access" in client_metadata.scope.split():
+            auth_params["prompt"] = "consent"
+
+    parsed_endpoint = urlparse(authorization_endpoint)
+    query_params = parse_qsl(parsed_endpoint.query, keep_blank_values=True)
+    query_params.extend(auth_params.items())
+    authorization_url = urlunparse(parsed_endpoint._replace(query=urlencode(query_params)))
+
+    return OAuthAuthorizationRedirect(
+        authorization_url=authorization_url,
+        state=state,
+        code_verifier=pkce_params.code_verifier,
+    )
+
+
+def _prepare_token_auth(
+    data: dict[str, str], headers: dict[str, str], client_info: OAuthClientInformationFull | None
+) -> tuple[dict[str, str], dict[str, str]]:
+    if not client_info:
+        return data, headers
+
+    auth_method = client_info.token_endpoint_auth_method
+
+    if auth_method == "client_secret_basic" and client_info.client_id and client_info.client_secret:
+        # URL-encode client ID and secret per RFC 6749 Section 2.3.1
+        encoded_id = quote(client_info.client_id, safe="")
+        encoded_secret = quote(client_info.client_secret, safe="")
+        credentials = f"{encoded_id}:{encoded_secret}"
+        encoded_credentials = base64.b64encode(credentials.encode()).decode()
+        headers["Authorization"] = f"Basic {encoded_credentials}"
+        # Don't include client_secret in body for basic auth
+        data = {k: v for k, v in data.items() if k != "client_secret"}
+    elif auth_method == "client_secret_post" and client_info.client_id and client_info.client_secret:
+        # Include client_id and client_secret in request body (RFC 6749 §2.3.1)
+        data["client_id"] = client_info.client_id
+        data["client_secret"] = client_info.client_secret
+    # For auth_method == "none", don't add any client_secret
+
+    return data, headers
+
+
+def build_authorization_code_token_request(
+    *,
+    token_endpoint: str,
+    auth_code: str,
+    code_verifier: str,
+    client_info: OAuthClientInformationFull,
+    client_metadata: OAuthClientMetadata,
+    resource_url: str | None = None,
+    token_data: dict[str, Any] | None = None,
+) -> httpx.Request:
+    """Build a token request for an authorization-code callback.
+
+    Proxy and server-side callers can use this with the code returned to their
+    callback endpoint plus the code verifier from `OAuthAuthorizationRedirect`.
+
+    Args:
+        token_endpoint: OAuth token endpoint URL.
+        auth_code: Authorization code returned by the callback.
+        code_verifier: PKCE verifier stored with the authorization redirect.
+        client_info: Registered OAuth client information.
+        client_metadata: Client metadata containing the redirect URI.
+        resource_url: Optional RFC 8707 resource value.
+        token_data: Optional additional form fields to include before SDK fields.
+
+    Returns:
+        HTTPX request ready to send to the token endpoint.
+
+    Raises:
+        OAuthFlowError: If no client ID or redirect URI is available.
+    """
+    if client_info.client_id is None:
+        raise OAuthFlowError("No client ID provided for authorization code grant")
+    if not client_metadata.redirect_uris:
+        raise OAuthFlowError("No redirect URIs provided for authorization code grant")
+
+    request_data: dict[str, str] = {k: str(v) for k, v in (token_data or {}).items()}
+    request_data.update(
+        {
+            "grant_type": "authorization_code",
+            "code": auth_code,
+            "redirect_uri": str(client_metadata.redirect_uris[0]),
+            "client_id": client_info.client_id,
+            "code_verifier": code_verifier,
+        }
+    )
+
+    if resource_url:
+        request_data["resource"] = resource_url
+
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    request_data, headers = _prepare_token_auth(request_data, headers, client_info)
+
+    return httpx.Request("POST", token_endpoint, data=request_data, headers=headers)
 
 
 class TokenStorage(Protocol):
@@ -195,27 +355,7 @@ class OAuthContext:
         if headers is None:
             headers = {}  # pragma: no cover
 
-        if not self.client_info:
-            return data, headers
-
-        auth_method = self.client_info.token_endpoint_auth_method
-
-        if auth_method == "client_secret_basic" and self.client_info.client_id and self.client_info.client_secret:
-            # URL-encode client ID and secret per RFC 6749 Section 2.3.1
-            encoded_id = quote(self.client_info.client_id, safe="")
-            encoded_secret = quote(self.client_info.client_secret, safe="")
-            credentials = f"{encoded_id}:{encoded_secret}"
-            encoded_credentials = base64.b64encode(credentials.encode()).decode()
-            headers["Authorization"] = f"Basic {encoded_credentials}"
-            # Don't include client_secret in body for basic auth
-            data = {k: v for k, v in data.items() if k != "client_secret"}
-        elif auth_method == "client_secret_post" and self.client_info.client_id and self.client_info.client_secret:
-            # Include client_id and client_secret in request body (RFC 6749 §2.3.1)
-            data["client_id"] = self.client_info.client_id
-            data["client_secret"] = self.client_info.client_secret
-        # For auth_method == "none", don't add any client_secret
-
-        return data, headers
+        return _prepare_token_auth(data, headers, self.client_info)
 
 
 class OAuthClientProvider(httpx.Auth):
@@ -332,39 +472,23 @@ class OAuthClientProvider(httpx.Auth):
         if not self.context.client_info:
             raise OAuthFlowError("No client info available for authorization")  # pragma: no cover
 
-        # Generate PKCE parameters
-        pkce_params = PKCEParameters.generate()
-        state = secrets.token_urlsafe(32)
-
-        auth_params = {
-            "response_type": "code",
-            "client_id": self.context.client_info.client_id,
-            "redirect_uri": str(self.context.client_metadata.redirect_uris[0]),
-            "state": state,
-            "code_challenge": pkce_params.code_challenge,
-            "code_challenge_method": "S256",
-        }
-
-        # Only include resource param if conditions are met
+        resource_url = None
         if self.context.should_include_resource_param(self.context.protocol_version):
-            auth_params["resource"] = self.context.get_resource_url()  # RFC 8707
+            resource_url = self.context.get_resource_url()  # RFC 8707
 
-        if self.context.client_metadata.scope:  # pragma: no branch
-            auth_params["scope"] = self.context.client_metadata.scope
-
-            # OIDC requires prompt=consent when offline_access is requested
-            # https://openid.net/specs/openid-connect-core-1_0.html#OfflineAccess
-            if "offline_access" in self.context.client_metadata.scope.split():
-                auth_params["prompt"] = "consent"
-
-        authorization_url = f"{auth_endpoint}?{urlencode(auth_params)}"
-        await self.context.redirect_handler(authorization_url)
+        redirect = build_authorization_redirect(
+            authorization_endpoint=auth_endpoint,
+            client_info=self.context.client_info,
+            client_metadata=self.context.client_metadata,
+            resource_url=resource_url,
+        )
+        await self.context.redirect_handler(redirect.authorization_url)
 
         # Wait for callback
         result = await self.context.callback_handler()
 
-        if result.state is None or not secrets.compare_digest(result.state, state):
-            raise OAuthFlowError(f"State parameter mismatch: {result.state} != {state}")
+        if result.state is None or not secrets.compare_digest(result.state, redirect.state):
+            raise OAuthFlowError(f"State parameter mismatch: {result.state} != {redirect.state}")
 
         # RFC 9207: validate the authorization-response issuer
         validate_authorization_response_iss(result.iss, self.context.oauth_metadata)
@@ -373,7 +497,7 @@ class OAuthClientProvider(httpx.Auth):
             raise OAuthFlowError("No authorization code received")
 
         # Return auth code and code verifier for token exchange
-        return result.code, pkce_params.code_verifier
+        return result.code, redirect.code_verifier
 
     def _get_token_endpoint(self) -> str:
         if self.context.oauth_metadata and self.context.oauth_metadata.token_endpoint:
@@ -384,7 +508,7 @@ class OAuthClientProvider(httpx.Auth):
         return token_url
 
     async def _exchange_token_authorization_code(
-        self, auth_code: str, code_verifier: str, *, token_data: dict[str, Any] | None = {}
+        self, auth_code: str, code_verifier: str, *, token_data: dict[str, Any] | None = None
     ) -> httpx.Request:
         """Build token exchange request for authorization_code flow."""
         if self.context.client_metadata.redirect_uris is None:
@@ -392,27 +516,19 @@ class OAuthClientProvider(httpx.Auth):
         if not self.context.client_info:
             raise OAuthFlowError("Missing client info")  # pragma: no cover
 
-        token_url = self._get_token_endpoint()
-        token_data = token_data or {}
-        token_data.update(
-            {
-                "grant_type": "authorization_code",
-                "code": auth_code,
-                "redirect_uri": str(self.context.client_metadata.redirect_uris[0]),
-                "client_id": self.context.client_info.client_id,
-                "code_verifier": code_verifier,
-            }
-        )
-
-        # Only include resource param if conditions are met
+        resource_url = None
         if self.context.should_include_resource_param(self.context.protocol_version):
-            token_data["resource"] = self.context.get_resource_url()  # RFC 8707
+            resource_url = self.context.get_resource_url()  # RFC 8707
 
-        # Prepare authentication based on preferred method
-        headers = {"Content-Type": "application/x-www-form-urlencoded"}
-        token_data, headers = self.context.prepare_token_auth(token_data, headers)
-
-        return httpx.Request("POST", token_url, data=token_data, headers=headers)
+        return build_authorization_code_token_request(
+            token_endpoint=self._get_token_endpoint(),
+            auth_code=auth_code,
+            code_verifier=code_verifier,
+            client_info=self.context.client_info,
+            client_metadata=self.context.client_metadata,
+            resource_url=resource_url,
+            token_data=token_data,
+        )
 
     async def _handle_token_response(self, response: httpx.Response) -> None:
         """Handle token exchange response."""

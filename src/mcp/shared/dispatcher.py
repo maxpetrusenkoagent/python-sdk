@@ -16,28 +16,55 @@ See `JSONRPCDispatcher` for the production implementation and
 embedding a server in-process.
 """
 
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Protocol, TypedDict, TypeVar, runtime_checkable
 
 import anyio
 import anyio.abc
+from mcp_types import RequestId
 
 from mcp.shared.message import MessageMetadata
 from mcp.shared.transport_context import TransportContext
-from mcp.types import RequestId
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "CallOptions",
     "DispatchContext",
-    "DispatchMiddleware",
     "Dispatcher",
     "OnNotify",
+    "OnNotifyIntercept",
     "OnRequest",
     "Outbound",
     "ProgressFnT",
+    "as_request_id",
+    "coerce_request_id",
+    "run_notify_intercept",
 ]
 
 TransportT_co = TypeVar("TransportT_co", bound=TransportContext, covariant=True)
+
+
+def as_request_id(value: object) -> RequestId | None:
+    """Narrow an untyped wire value to a `RequestId`, or None; rejects bool (True would alias request id 1)."""
+    if isinstance(value, str | int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def coerce_request_id(request_id: RequestId) -> RequestId:
+    """Coerce a stringified int request id back to int so a peer-echoed id still correlates (matches the TS SDK).
+
+    This is the collision/correlation domain dispatchers share: "7" and 7 are one
+    id for correlation purposes, even where the wire carries the verbatim value.
+    """
+    if isinstance(request_id, str):
+        try:
+            return int(request_id)
+        except ValueError:
+            pass
+    return request_id
 
 
 class ProgressFnT(Protocol):
@@ -52,8 +79,27 @@ class CallOptions(TypedDict, total=False):
     All keys are optional. Dispatchers ignore keys they do not understand.
     """
 
+    request_id: RequestId
+    """Send the request under this caller-supplied id instead of a dispatcher-minted one.
+
+    The peer sees the value verbatim ("7" stays a string). A value that collides
+    with one of the sender's own in-flight request ids raises `ValueError`.
+    Callers that need to know a request's id before its result arrives (a
+    `subscriptions/listen` stream is demultiplexed by it) mint their own ids
+    here; string ids that don't parse as integers can never collide with the
+    dispatcher's minted sequence. Per the class contract, dispatchers that
+    predate this key ignore it and mint as usual.
+    """
+
     timeout: float
     """Seconds to wait for a result before raising and sending `notifications/cancelled`."""
+
+    cancel_on_abandon: bool
+    """Whether abandoning this request (timeout or caller cancellation) sends `notifications/cancelled`.
+
+    Defaults to `True`. Set `False` for requests the protocol forbids cancelling, such as `initialize`.
+    Also suppressed when resumption hints reach the transport, or when the request was never written.
+    """
 
     on_progress: ProgressFnT
     """Receive `notifications/progress` updates for this request."""
@@ -78,6 +124,9 @@ class CallOptions(TypedDict, total=False):
     resumption is removed in the next protocol revision.
     """
 
+    headers: dict[str, str]
+    """Transport-layer hint: HTTP transports merge these onto the outgoing request; non-HTTP transports ignore."""
+
 
 @runtime_checkable
 class Outbound(Protocol):
@@ -97,9 +146,6 @@ class Outbound(Protocol):
     ) -> dict[str, Any]:
         """Send a request and await its raw result dict.
 
-        `opts` carries per-call `timeout` / `on_progress` / resumption hints;
-        see `CallOptions`.
-
         Raises:
             MCPError: If the peer responded with an error, or the handler
                 raised. Implementations normalize all handler exceptions to
@@ -107,7 +153,7 @@ class Outbound(Protocol):
         """
         ...
 
-    async def notify(self, method: str, params: Mapping[str, Any] | None) -> None:
+    async def notify(self, method: str, params: Mapping[str, Any] | None, opts: CallOptions | None = None) -> None:
         """Send a fire-and-forget notification."""
         ...
 
@@ -178,8 +224,24 @@ OnRequest = Callable[[DispatchContext[TransportContext], str, Mapping[str, Any] 
 OnNotify = Callable[[DispatchContext[TransportContext], str, Mapping[str, Any] | None], Awaitable[None]]
 """Handler for inbound notifications: `(ctx, method, params)`."""
 
-DispatchMiddleware = Callable[[OnRequest], OnRequest]
-"""Wraps an `OnRequest` to produce another `OnRequest`. Applied outermost-first."""
+OnNotifyIntercept = Callable[[str, Mapping[str, Any] | None], bool]
+"""Synchronous receive-order intercept for inbound notifications: `(method, params) -> consumed`.
+
+Runs before `on_notify` is scheduled so correlation state advances in wire order
+relative to response resolution (the client's listen demux depends on this).
+Returning True consumes the notification. Must not block the receive path.
+"""
+
+
+def run_notify_intercept(intercept: OnNotifyIntercept | None, method: str, params: Mapping[str, Any] | None) -> bool:
+    """Invoke `intercept`, containing a raise to that one notification (never the receive loop)."""
+    if intercept is None:
+        return False
+    try:
+        return intercept(method, params)
+    except Exception:
+        logger.exception("notification intercept raised; passing %r through", method)
+        return False
 
 
 class Dispatcher(Outbound, Protocol[TransportT_co]):
@@ -187,12 +249,15 @@ class Dispatcher(Outbound, Protocol[TransportT_co]):
 
     Implementations own correlation of outbound requests to inbound results, the
     receive loop, per-request concurrency, and cancellation/progress wiring.
+
+    The lifecycle surface is provisional; `run()` may change before v2 stable.
     """
 
     async def run(
         self,
         on_request: OnRequest,
         on_notify: OnNotify,
+        on_notify_intercept: OnNotifyIntercept | None = None,
         *,
         task_status: anyio.abc.TaskStatus[None] = anyio.TASK_STATUS_IGNORED,
     ) -> None:
@@ -200,7 +265,9 @@ class Dispatcher(Outbound, Protocol[TransportT_co]):
 
         Each inbound request is dispatched to `on_request` in its own task;
         the returned dict (or raised `MCPError`) is sent back as the response.
-        Inbound notifications go to `on_notify`.
+        Implementations MUST offer every inbound notification to
+        `on_notify_intercept` synchronously in receive order (via
+        `run_notify_intercept`), handing only unconsumed ones to `on_notify`.
 
         `task_status.started()` is called once the dispatcher is ready to
         accept `send_request`/`notify` calls, so callers can use

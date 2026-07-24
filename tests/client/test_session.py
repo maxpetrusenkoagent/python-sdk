@@ -1271,7 +1271,7 @@ async def test_dispatcher_keyword_send_request_before_enter_raises_runtimeerror(
     session = ClientSession(dispatcher=client_side)
     with anyio.fail_after(5), pytest.raises(RuntimeError) as exc:
         await session.send_ping()
-    assert str(exc.value) == "DirectDispatcher.send_raw_request called before run()"
+    assert "async context manager" in str(exc.value)
 
 
 @pytest.mark.anyio
@@ -1981,3 +1981,29 @@ def test_intercept_consumes_acks_for_live_routes_and_leaves_malformed_ones():
     # Events deliver but are never consumed - they still tee to message_handler.
     assert intercept("notifications/tools/list_changed", meta) is False
     assert list(route._pending) == [ToolsListChanged()]  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.anyio
+async def test_session_requires_context_manager():
+    read_send, read_receive = anyio.create_memory_object_stream[SessionMessage | Exception](1)
+    write_send, write_receive = anyio.create_memory_object_stream[SessionMessage](1)
+
+    async with read_send, read_receive, write_send, write_receive:
+        session = ClientSession(read_receive, write_send)
+
+        with pytest.raises(RuntimeError, match="async context manager"):
+            await session.initialize()
+
+
+@pytest.mark.anyio
+async def test_session_reentry_raises_error():
+    read_send, read_receive = anyio.create_memory_object_stream[SessionMessage | Exception](1)
+    write_send, write_receive = anyio.create_memory_object_stream[SessionMessage](1)
+
+    async with read_send, read_receive, write_send, write_receive:
+        session = ClientSession(read_receive, write_send)
+
+        async with session:
+            with pytest.raises(RuntimeError, match="already running"):
+                async with session:
+                    pass
